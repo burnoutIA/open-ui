@@ -1,3 +1,5 @@
+import { stressSteps } from '../shared/stress.js'
+
 const CONTROL_GROUPS = [
   { key: 'variants', label: 'Variantes' },
   { key: 'content', label: 'Contenu' }
@@ -25,7 +27,7 @@ export function getComponentDefaults(component) {
   return defaults
 }
 
-export function renderControls(container, component, values, onChange) {
+export function renderControls(container, component, values, onChange, { idPrefix = 'control' } = {}) {
   container.replaceChildren()
 
   for (const group of CONTROL_GROUPS) {
@@ -40,7 +42,7 @@ export function renderControls(container, component, values, onChange) {
     fieldset.append(legend)
 
     for (const [key, control] of controls) {
-      fieldset.append(createControl(group.key, key, control, values[key], onChange))
+      fieldset.append(createControl(group.key, key, control, values[key], onChange, idPrefix))
     }
 
     container.append(fieldset)
@@ -87,8 +89,8 @@ export function renderComposition(container, component) {
   container.append(section)
 }
 
-function createControl(groupName, key, control, value, onChange) {
-  const id = `control-${safeId(groupName)}-${safeId(key)}`
+function createControl(groupName, key, control, value, onChange, idPrefix = 'control') {
+  const id = `${idPrefix}-${safeId(groupName)}-${safeId(key)}`
 
   if (control.type === 'checkbox') {
     const wrapper = document.createElement('div')
@@ -137,7 +139,10 @@ function createControl(groupName, key, control, value, onChange) {
   }
 
   if (control.type === 'number') {
-    wrapper.append(createNumber(id, key, control, value, onChange))
+    appendStressable(wrapper, key, control, value, onChange, (initial, change) => {
+      const input = createNumber(id, key, control, initial, change)
+      return { element: input, show: (next) => { input.value = String(next) } }
+    })
     return wrapper
   }
 
@@ -146,8 +151,24 @@ function createControl(groupName, key, control, value, onChange) {
     return wrapper
   }
 
+  if (control.type === 'image') {
+    appendStressable(wrapper, key, control, value, onChange, (initial, change) => createImageField(id, key, control, initial, change))
+    return wrapper
+  }
+
   if (control.type === 'array') {
-    wrapper.append(createArrayEditor(id, key, control, value, onChange, label.id))
+    appendStressable(wrapper, key, control, value, onChange, (initial, change) => {
+      let editor = createArrayEditor(id, key, control, initial, change, label.id)
+      return {
+        element: editor,
+        // L'éditeur de liste se reconstruit pour montrer les éléments générés.
+        show: (next) => {
+          const rebuilt = createArrayEditor(id, key, control, next, change, label.id)
+          editor.replaceWith(rebuilt)
+          editor = rebuilt
+        }
+      }
+    })
     return wrapper
   }
 
@@ -156,8 +177,76 @@ function createControl(groupName, key, control, value, onChange) {
     return wrapper
   }
 
-  wrapper.append(createText(id, key, value, onChange, control))
+  appendStressable(wrapper, key, control, value, onChange, (initial, change) => {
+    const input = createText(id, key, initial, change, control)
+    return { element: input, show: (next) => { input.value = next } }
+  })
   return wrapper
+}
+
+// Boutons de stress sous un champ texte, nombre ou liste : chaque clic passe au palier suivant
+// (3 mots, 6, 12… mot interminable, vide) ; « Rétablir » rend la valeur d'avant le stress.
+// Une saisie à la main remplace cette valeur : elle devient la nouvelle référence.
+function appendStressable(wrapper, key, control, value, onChange, createField) {
+  const steps = stressSteps(control)
+  let current = value
+  let step = -1
+  let original
+
+  const field = createField(value, (changedKey, next, changedControl) => {
+    current = next
+    step = -1
+    original = undefined
+    refresh()
+    onChange(changedKey, next, changedControl)
+  })
+  wrapper.append(field.element)
+  if (!steps.length) return
+
+  const row = document.createElement('div')
+  row.className = 'control__stress'
+
+  const stressButton = document.createElement('button')
+  stressButton.type = 'button'
+  stressButton.className = 'stress-button'
+
+  const restoreButton = document.createElement('button')
+  restoreButton.type = 'button'
+  restoreButton.className = 'stress-button'
+  restoreButton.textContent = 'Rétablir'
+
+  const apply = (next) => {
+    current = next
+    field.show(next)
+    refresh()
+    onChange(key, next, control)
+  }
+
+  const createItem = () => {
+    const itemSchema = resolveArrayItemSchema(control, original)
+    return itemSchema ? createArrayItemDefault(itemSchema) : {}
+  }
+
+  function refresh() {
+    stressButton.textContent = step === -1 ? 'Stress' : `Stress · ${steps[step].label}`
+    restoreButton.disabled = step === -1
+  }
+
+  stressButton.addEventListener('click', () => {
+    if (step === -1) original = cloneValue(current)
+    step = (step + 1) % steps.length
+    apply(steps[step].value(original, createItem))
+  })
+
+  restoreButton.addEventListener('click', () => {
+    step = -1
+    apply(cloneValue(original))
+    original = undefined
+  })
+
+  refresh()
+  row.append(stressButton, restoreButton)
+  wrapper.append(row)
 }
 
 function createSelect(id, key, control, value, onChange) {
@@ -205,6 +294,45 @@ function createText(id, key, value, onChange, control) {
   input.value = value == null ? '' : String(value)
   input.addEventListener('input', () => onChange(key, input.value, control))
   return input
+}
+
+// Image : source et texte alternatif ; un texte alternatif vide déclare l'image décorative.
+function createImageField(id, key, control, value, onChange) {
+  const box = document.createElement('div')
+  box.className = 'image-control'
+  let current = { src: value?.src ?? '', alt: value?.alt ?? '' }
+
+  const src = document.createElement('input')
+  src.id = id
+  src.name = `${key}.src`
+  src.type = 'text'
+  src.placeholder = '/__openui/fake-image/1600x900.svg'
+
+  const altId = `${id}-alt`
+  const altLabel = document.createElement('label')
+  altLabel.className = 'image-control__label'
+  altLabel.htmlFor = altId
+  altLabel.textContent = 'Texte alternatif (vide = décorative)'
+
+  const alt = document.createElement('input')
+  alt.id = altId
+  alt.name = `${key}.alt`
+  alt.type = 'text'
+
+  const show = (next) => {
+    current = { src: next?.src ?? '', alt: next?.alt ?? '' }
+    src.value = current.src
+    alt.value = current.alt
+  }
+  show(current)
+
+  src.addEventListener('input', () => onChange(key, { ...current, src: src.value }, control))
+  alt.addEventListener('input', () => onChange(key, { ...current, alt: alt.value }, control))
+  // Garder `current` à jour après chaque saisie.
+  for (const input of [src, alt]) input.addEventListener('input', () => { current = { src: src.value, alt: alt.value } })
+
+  box.append(src, altLabel, alt)
+  return { element: box, show }
 }
 
 function createColor(id, key, control, value, onChange) {

@@ -22,6 +22,19 @@ document.addEventListener('click', (event) => {
   if (link) event.preventDefault()
 })
 
+// Page des tokens : cliquer un nom copie son var(--…) pour l'utiliser dans un composant.
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-copy-token]')
+  if (!button) return
+  const status = document.querySelector('[data-copy-status]')
+  try {
+    await navigator.clipboard.writeText(button.dataset.copyToken)
+    if (status) status.textContent = `${button.dataset.copyToken} copié`
+  } catch {
+    if (status) status.textContent = `Copie impossible : ${button.dataset.copyToken}`
+  }
+})
+
 const resizeObserver = new ResizeObserver(reportHeight)
 resizeObserver.observe(root)
 
@@ -66,7 +79,8 @@ async function handleMessage(event) {
       body: JSON.stringify({
         entryType: event.data.entryType,
         entryId: event.data.entryId,
-        props: event.data.props
+        props: event.data.props,
+        instanceOverrides: event.data.instanceOverrides
       }),
       signal: activeRequest.signal
     })
@@ -85,6 +99,8 @@ async function handleMessage(event) {
       entryKey: payload.entry.key,
       entryType: payload.entry.type,
       html: payload.html,
+      instances: payload.instances ?? [],
+      meta: payload.meta ?? null,
       revision
     })
     requestAnimationFrame(reportHeight)
@@ -142,15 +158,28 @@ function injectAxe(frame, source) {
   return frameWindow.axe
 }
 
+// Débordement horizontal, en px : un composant plus large que son conteneur, ou une page plus large
+// que la fenêtre (défilement horizontal, critère RGAA 10.11). Le débordement reste visible, sans barre.
+function measureOverflow() {
+  if (document.body.dataset.entryType === 'page') {
+    const pageRoot = pageFrame.contentDocument?.documentElement
+    return pageRoot ? Math.max(0, pageRoot.scrollWidth - pageRoot.clientWidth) : 0
+  }
+  return Math.max(0, root.scrollWidth - root.clientWidth)
+}
+
 function reportHeight() {
+  const overflow = measureOverflow()
+  root.classList.toggle('preview-mount--overflow', overflow > 0)
+
   if (document.body.dataset.entryType === 'page') {
     const pageHeight = syncPageHeight()
-    postToShowcase(SHOWCASE_MESSAGES.resize, { height: pageHeight })
+    postToShowcase(SHOWCASE_MESSAGES.resize, { height: pageHeight, overflow })
     return
   }
 
   const rootHeight = Math.ceil(root.getBoundingClientRect().height)
-  postToShowcase(SHOWCASE_MESSAGES.resize, { height: rootHeight + 96 })
+  postToShowcase(SHOWCASE_MESSAGES.resize, { height: rootHeight + 96, overflow })
 }
 
 function mountComponent(html, entry) {

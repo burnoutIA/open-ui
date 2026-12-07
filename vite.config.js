@@ -1,11 +1,16 @@
 import fs from 'fs'
+import { createHash } from 'crypto'
 import path from 'path'
 import { defineConfig } from 'vite'
 import { SHOWCASE_API } from './showcase/shared/protocol.js'
+import { FAKE_IMAGE_PREFIX, parseFakeImageUrl, renderFakeImage } from './showcase/shared/fake-image.js'
 import { getShowcaseCatalog, getShowcaseEntry, normalizeShowcaseProps } from './showcase/server/catalog.js'
 import { readJsonBody, sendJson } from './showcase/server/http.js'
 import { EMPTY_PROJECT_SCRIPT, EMPTY_PROJECT_STYLESHEET } from './showcase/server/project-style.js'
 import { validateHtmlWithW3c } from './showcase/server/html-validator.js'
+import { readProjectTokens, renderTokensPage, tokensCatalogEntry } from './showcase/server/tokens.js'
+import { computeSourceVersions } from './showcase/server/source-version.js'
+import { getComponentEntries, getPageEntries } from './scripts/design-system.js'
 import { loadOpenUIConfig } from './scripts/openui-config.js'
 import { renderTwig as renderTwigFile } from './scripts/twig-renderer.js'
 
@@ -25,8 +30,24 @@ const PROJECT_SCRIPT = CONFIG.scriptEntry
 const PROJECT_SCRIPT_ID = 'virtual:openui-project-scripts'
 const RESOLVED_PROJECT_SCRIPT_ID = `\0${PROJECT_SCRIPT_ID}.js`
 
-function renderTwig(filePath, data = {}) {
-  return renderTwigFile(ROOT, filePath, data)
+function renderTwig(filePath, data = {}, instances = null) {
+  return renderTwigFile(ROOT, filePath, data, instances)
+}
+
+// Build : chaque image d'exemple utilisée par une page devient un fichier, que Vite renomme et copie dans les assets.
+const FAKE_IMAGES_DIR = path.join(ROOT, '.openui/fake-images')
+const FAKE_IMAGE_URL = /\/__openui\/fake-image\/\d{1,4}x\d{1,4}\.svg(?:\?label=[^"\s<>]*)?/g
+
+function materializeFakeImages(html) {
+  return html.replace(FAKE_IMAGE_URL, (url) => {
+    const image = parseFakeImageUrl(url.replaceAll('&amp;', '&'))
+    if (!image) return url
+    const suffix = image.label ? `-${createHash('sha1').update(image.label).digest('hex').slice(0, 8)}` : ''
+    const file = `${image.width}x${image.height}${suffix}.svg`
+    fs.mkdirSync(FAKE_IMAGES_DIR, { recursive: true })
+    fs.writeFileSync(path.join(FAKE_IMAGES_DIR, file), renderFakeImage(image.width, image.height, image.label))
+    return `/.openui/fake-images/${file}`
+  })
 }
 
 function copySketchesToPublic() {
@@ -161,7 +182,7 @@ function openUIPlugin() {
       const pages = listPageSlugs()
       const inputs = {}
       for (const slug of pages) {
-        const html = await renderTwig(path.join(PAGES_DIR, `${slug}.twig`), {})
+        const html = materializeFakeImages(await renderTwig(path.join(PAGES_DIR, `${slug}.twig`), {}))
         const tmpPath = path.join(ROOT, `${slug}.html`)
         fs.writeFileSync(tmpPath, html, 'utf8')
         temporaryHtmlPaths.add(tmpPath)
@@ -215,13 +236,31 @@ function openUIPlugin() {
       server.middlewares.use(async (req, res, next) => {
         const pathname = new URL(req.url, 'http://localhost').pathname
 
+        if (pathname.startsWith(FAKE_IMAGE_PREFIX)) {
+          const image = parseFakeImageUrl(req.url)
+          if (!image) return next()
+          res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8')
+          res.end(renderFakeImage(image.width, image.height, image.label))
+          return
+        }
+
         if (pathname === SHOWCASE_API.catalog) {
           if (req.method !== 'GET') {
             sendJson(res, 405, { error: 'Méthode non autorisée.' })
             return
           }
 
-          const entries = getShowcaseCatalog()
+          // Les tokens ouvrent le catalogue : c'est l'étape 1 du design system.
+          const tokensEntry = tokensCatalogEntry(CONFIG)
+          if (tokensEntry) {
+            const pairs = readProjectTokens(CONFIG)?.contrast ?? []
+            tokensEntry.contrast = { total: pairs.length, failing: pairs.filter((pair) => !pair.ok).length }
+          }
+          const components = getComponentEntries()
+          const pages = getPageEntries()
+          const versions = computeSourceVersions({ components, pages, config: CONFIG, root: ROOT })
+          const entries = [...(tokensEntry ? [tokensEntry] : []), ...getShowcaseCatalog({ components, pages })]
+            .map((entry) => ({ ...entry, sourceVersion: versions[entry.key] }))
           sendJson(res, 200, {
             entries,
             counts: {
@@ -242,6 +281,30 @@ function openUIPlugin() {
             const payload = await readJsonBody(req)
             const entryType = typeof payload.entryType === 'string' ? payload.entryType : ''
             const entryId = typeof payload.entryId === 'string' ? payload.entryId : ''
+
+            if (entryType === 'tokens') {
+              const tokensEntry = tokensCatalogEntry(CONFIG)
+              if (!tokensEntry) {
+                sendJson(res, 404, { error: 'Aucun fichier de tokens dans ce workspace.' })
+                return
+              }
+              const tokens = readProjectTokens(CONFIG)
+              sendJson(res, 200, {
+                html: renderTokensPage(tokens),
+                entry: { id: tokensEntry.id, type: 'tokens', key: tokensEntry.key, name: tokensEntry.name, level: tokensEntry.level },
+                props: {},
+                instances: [],
+                // Seul contrôle pertinent pour les tokens : les paires de contraste des rôles.
+                meta: {
+                  contrast: {
+                    total: tokens?.contrast.length ?? 0,
+                    failing: tokens?.contrast.filter((pair) => !pair.ok).length ?? 0
+                  }
+                }
+              })
+              return
+            }
+
             const entry = getShowcaseEntry(entryType, entryId)
 
             if (!entry) {
@@ -250,7 +313,11 @@ function openUIPlugin() {
             }
 
             const props = normalizeShowcaseProps(entry.schema, payload.props)
-            const html = await renderTwig(entry.twigPath, props)
+            // Page : composants posés par la page et son gabarit, modifiables un par un depuis le Showcase.
+            const instances = entryType === 'page'
+              ? { overrides: payload.instanceOverrides && typeof payload.instanceOverrides === 'object' ? payload.instanceOverrides : {} }
+              : null
+            const html = await renderTwig(entry.twigPath, props, instances)
             sendJson(res, 200, {
               html,
               entry: {
@@ -260,7 +327,8 @@ function openUIPlugin() {
                 name: entry.schema.name,
                 level: entryType === 'page' ? 'page' : entry.schema.level
               },
-              props
+              props,
+              instances: instances?.instances ?? []
             })
           } catch (error) {
             sendJson(res, 422, { error: error.message })
@@ -336,6 +404,14 @@ function openUIPlugin() {
       const isProjectContract = file.includes(`${path.sep}dev${path.sep}`) && /\.(twig|json)$/.test(file)
       const isSketch = file.includes(`${path.sep}dev${path.sep}sketches${path.sep}`)
       const isProjectStylesheet = path.resolve(file) === PROJECT_STYLESHEET
+      // Page des tokens rendue côté serveur : un changement du fichier de tokens la recharge.
+      const isTokensFile = path.resolve(file) === CONFIG.tokensFile
+
+      if (isTokensFile && !isProjectStylesheet) {
+        clearTimeout(fullReloadTimer)
+        fullReloadTimer = setTimeout(() => server.ws.send({ type: 'full-reload' }), FULL_RELOAD_DELAY)
+        return
+      }
 
       if (isProjectContract || isSketch || isProjectStylesheet) {
         // En Tailwind, un Twig modifié peut introduire de nouvelles classes : la feuille doit être régénérée.
@@ -384,6 +460,8 @@ export default defineConfig(async () => ({
   build: {
     // axe-core reste isolé et chargé uniquement au lancement d'un contrôle.
     chunkSizeWarningLimit: 600,
+    // Images d'exemple : toujours des fichiers, jamais du base64 dans le HTML livré.
+    assetsInlineLimit: (file) => (file.includes(`${path.sep}.openui${path.sep}fake-images${path.sep}`) ? false : undefined),
     outDir: 'public',
     emptyOutDir: true
   }

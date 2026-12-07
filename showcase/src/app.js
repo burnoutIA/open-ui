@@ -1,11 +1,13 @@
 import { SHOWCASE_API, SHOWCASE_MESSAGES, SHOWCASE_PREVIEW_SOURCE, SHOWCASE_SOURCE } from '../shared/protocol.js'
 import { getComponentDefaults, renderComposition, renderControls } from './controls.js'
 import { summarizeQualityReport } from './quality-state.js'
+import { contextKey, loadQualityRecord, saveQualityRecord } from './quality-cache.js'
 import { isCurrentRender, normalizeRenderedHtml } from './render-state.js'
 import { highlightHtml } from './html-highlight.js'
 
-const LEVEL_ORDER = ['page', 'atom', 'molecule', 'organism', 'template']
+const LEVEL_ORDER = ['foundation', 'page', 'atom', 'molecule', 'organism', 'template']
 const LEVEL_LABELS = {
+  foundation: 'Fondations',
   page: 'Pages',
   atom: 'Atoms',
   molecule: 'Molécules',
@@ -24,6 +26,7 @@ const elements = {
   reset: document.querySelector('#reset-controls'),
   empty: document.querySelector('#inspector-empty'),
   controls: document.querySelector('#controls-container'),
+  instances: document.querySelector('#instances-container'),
   composition: document.querySelector('#composition-container'),
   propsOutput: document.querySelector('#props-output'),
   previewFrame: document.querySelector('#preview-frame'),
@@ -47,6 +50,11 @@ const elements = {
   w3cSummary: document.querySelector('#w3c-summary'),
   w3cResults: document.querySelector('#w3c-results'),
   axeBadge: document.querySelector('#axe-badge'),
+  overflowBadge: document.querySelector('#overflow-badge'),
+  rgaaBadge: document.querySelector('#rgaa-badge'),
+  contrastBadge: document.querySelector('#contrast-badge'),
+  qualityAction: document.querySelector('.quality-action'),
+  htmlOutput: document.querySelector('#html-output'),
   axeSummary: document.querySelector('#axe-summary'),
   axeResults: document.querySelector('#axe-results'),
   background: document.querySelector('#preview-background')
@@ -56,6 +64,9 @@ const state = {
   entries: [],
   selected: null,
   props: {},
+  // Page : modifications temporaires par instance de composant, indexées par clé d'instance.
+  instanceOverrides: {},
+  instancesSignature: '',
   previewReady: false,
   renderTimer: null,
   renderRevision: 0,
@@ -92,6 +103,7 @@ async function loadCatalog() {
     if (!response.ok) throw new Error(payload.error ?? 'Catalogue indisponible.')
 
     state.entries = payload.entries ?? []
+    restoreCatalogQuality()
     elements.catalogCount.textContent = String(state.entries.length)
     const componentsCount = payload.counts?.components ?? state.entries.filter((entry) => entry.type === 'component').length
     const pagesCount = payload.counts?.pages ?? state.entries.filter((entry) => entry.type === 'page').length
@@ -164,7 +176,10 @@ function renderCatalog(query) {
       const category = document.createElement('span')
       category.className = 'component-button__category'
       category.textContent = entry.type === 'page' ? 'Page complète' : entry.category
-      const qualitySummary = summarizeQualityReport(state.qualityReports.get(entry.key))
+      // Tokens : le badge résume les contrastes des rôles, seul contrôle qui les concerne.
+      const qualitySummary = entry.type === 'tokens'
+        ? summarizeContrast(entry.contrast)
+        : summarizeQualityReport(state.qualityReports.get(entry.key))
       const quality = document.createElement('span')
       quality.className = 'component-button__quality'
       quality.dataset.status = qualitySummary.status
@@ -199,16 +214,25 @@ function selectEntry(entryKey, updateHash = true) {
 
   state.selected = entry
   state.props = getComponentDefaults(entry)
+  clearInstances()
   enableEntryWorkspace()
 
   if (updateHash) history.replaceState(null, '', `#${encodeURIComponent(entry.key)}`)
 
-  elements.componentMeta.textContent = [entry.type === 'page' ? 'page' : entry.level, entry.category, entry.id].filter(Boolean).join(' · ')
+  elements.componentMeta.textContent = entry.type === 'tokens'
+    ? 'fondations · tokens'
+    : [entry.type === 'page' ? 'page' : entry.level, entry.category, entry.id].filter(Boolean).join(' · ')
   elements.componentTitle.textContent = entry.name
   elements.componentDescription.textContent = entry.description
-  elements.previewFrame.title = `Prévisualisation de ${entry.type === 'page' ? 'la page' : 'du composant'} ${entry.name}`
-  elements.empty.hidden = true
-  elements.reset.disabled = false
+  elements.previewFrame.title = entry.type === 'tokens'
+    ? 'Prévisualisation des design tokens'
+    : `Prévisualisation de ${entry.type === 'page' ? 'la page' : 'du composant'} ${entry.name}`
+  applyQualityMode(entry)
+
+  // Les tokens ne se règlent pas ici : on renvoie vers leur fichier source.
+  elements.empty.hidden = entry.type !== 'tokens'
+  if (entry.type === 'tokens') elements.empty.textContent = 'Les tokens se modifient dans leur fichier source (voir en tête de l’aperçu) ; la page se met à jour à l’enregistrement.'
+  elements.reset.disabled = entry.type === 'tokens'
 
   renderControls(elements.controls, entry, state.props, updateProp)
   renderComposition(elements.composition, entry)
@@ -267,6 +291,7 @@ function updateProp(key, value) {
 function resetSelectedEntry() {
   if (!state.selected) return
   state.props = getComponentDefaults(state.selected)
+  clearInstances()
   forgetSelectedQualityReport()
   renderControls(elements.controls, state.selected, state.props, updateProp)
   updatePropsOutput()
@@ -274,7 +299,71 @@ function resetSelectedEntry() {
 }
 
 function updatePropsOutput() {
-  elements.propsOutput.textContent = JSON.stringify(state.props, null, 2)
+  const output = Object.keys(state.instanceOverrides).length
+    ? { ...state.props, instances: state.instanceOverrides }
+    : state.props
+  elements.propsOutput.textContent = JSON.stringify(output, null, 2)
+}
+
+function clearInstances() {
+  state.instanceOverrides = {}
+  state.instancesSignature = ''
+  elements.instances.replaceChildren()
+}
+
+// Composants posés par une page et son gabarit, détectés au rendu : chacun se modifie (et se stresse)
+// sans rien déclarer dans le JSON de la page. Les panneaux ne sont reconstruits que si la liste change,
+// pour ne pas perdre la saisie en cours.
+function renderInstances(instances) {
+  if (state.selected?.type !== 'page') return
+  const signature = instances.map((instance) => instance.key).join('|')
+  if (signature === state.instancesSignature) return
+  state.instancesSignature = signature
+  elements.instances.replaceChildren()
+  if (!instances.length) return
+
+  const section = document.createElement('section')
+  section.className = 'composition'
+  section.setAttribute('aria-labelledby', 'instances-title')
+
+  const title = document.createElement('h3')
+  title.className = 'composition__title'
+  title.id = 'instances-title'
+  title.textContent = 'Composants de la page'
+  section.append(title)
+
+  instances.forEach((instance, index) => {
+    const schema = state.entries.find((entry) => entry.type === 'component' && entry.id === instance.component)
+    if (!schema) return
+
+    const details = document.createElement('details')
+    details.className = 'relation-group'
+    details.dataset.instanceKey = instance.key
+
+    const summary = document.createElement('summary')
+    const hint = ['label', 'text', 'title', 'siteName'].map((name) => instance.props[name]).find((value) => typeof value === 'string' && value)
+    summary.textContent = hint ? `${schema.name} · ${hint}` : schema.name
+    details.append(summary)
+
+    const body = document.createElement('div')
+    body.className = 'instance-controls'
+    // Valeurs effectives : vrais défauts du composant (pas son `preview`), props passées par la page, modifications.
+    const values = {
+      ...getComponentDefaults({ ...schema, preview: undefined }),
+      ...instance.props,
+      ...state.instanceOverrides[instance.key]
+    }
+    renderControls(body, schema, values, (prop, value) => {
+      state.instanceOverrides[instance.key] = { ...state.instanceOverrides[instance.key], [prop]: value }
+      forgetSelectedQualityReport()
+      updatePropsOutput()
+      scheduleRender(false)
+    }, { idPrefix: `instance-${index}` })
+    details.append(body)
+    section.append(details)
+  })
+
+  elements.instances.append(section)
 }
 
 function scheduleRender(immediate) {
@@ -301,6 +390,7 @@ function sendRender() {
     entryType: state.selected.type,
     entryId: state.selected.id,
     props: state.props,
+    instanceOverrides: state.instanceOverrides,
     revision: state.renderRevision
   }, location.origin)
 }
@@ -375,6 +465,81 @@ function runQualityChecks() {
   requestAxeAudit(report)
 
   runW3cCheck(report)
+}
+
+// Tokens : Axe, W3C, débordement et HTML généré porteraient sur l'habillage de l'outil, pas sur le design
+// system. Seuls les contrastes entre rôles ont du sens ; ils sont calculés depuis le fichier de tokens.
+function applyQualityMode(entry) {
+  const isTokens = entry.type === 'tokens'
+  for (const element of [elements.w3cBadge, elements.axeBadge, elements.overflowBadge, elements.rgaaBadge, elements.qualityAction, elements.qualityOutput, elements.htmlOutput]) {
+    element.hidden = isTokens
+  }
+  elements.contrastBadge.hidden = !isTokens
+}
+
+function summarizeContrast(contrast) {
+  if (!contrast?.total) return { status: 'idle', label: 'Aucune paire de contraste', catalogLabel: '—' }
+  return contrast.failing
+    ? { status: 'fail', label: `${contrast.failing} contraste${contrast.failing > 1 ? 's' : ''} insuffisant${contrast.failing > 1 ? 's' : ''}`, catalogLabel: String(contrast.failing) }
+    : { status: 'pass', label: 'Contrastes conformes', catalogLabel: 'OK' }
+}
+
+function renderContrastBadge(contrast) {
+  if (!contrast?.total) {
+    setQualityBadge(elements.contrastBadge, 'idle', 'Contrastes · aucune paire de rôles')
+    return
+  }
+  const passing = contrast.total - contrast.failing
+  setQualityBadge(elements.contrastBadge, contrast.failing ? 'fail' : 'pass', contrast.failing
+    ? `Contrastes · ${contrast.failing} insuffisant${contrast.failing > 1 ? 's' : ''} sur ${contrast.total}`
+    : `Contrastes · ${passing}/${contrast.total} conformes`)
+}
+
+function currentQualityContext() {
+  return contextKey({
+    props: state.props,
+    instances: state.instanceOverrides,
+    background: elements.background.value,
+    viewport: document.querySelector('input[name="viewport"]:checked')?.value ?? 'auto'
+  })
+}
+
+// Badges du catalogue après un rechargement : derniers résultats encore valables pour les props par défaut.
+function restoreCatalogQuality() {
+  for (const entry of state.entries) {
+    if (entry.type === 'tokens') continue
+    const context = contextKey({
+      props: getComponentDefaults(entry),
+      background: elements.background.value,
+      viewport: document.querySelector('input[name="viewport"]:checked')?.value ?? 'auto'
+    })
+    const cached = loadQualityRecord(entry, context)
+    if (cached) state.qualityReports.set(entry.key, { entryKey: entry.key, ...cached })
+  }
+}
+
+// Après un rendu : reprendre le dernier résultat si les sources et le contexte n'ont pas changé,
+// sinon relancer Axe. Un fichier modifié change l'empreinte des sources (Vite recharge alors la page).
+function checkQualityIfNeeded() {
+  const cached = state.selected && loadQualityRecord(state.selected, currentQualityContext())
+  if (!cached || !state.renderedHtml || !state.previewReady) {
+    scheduleAutomaticAxeCheck()
+    return
+  }
+
+  clearTimeout(state.qualityTimer)
+  const report = {
+    id: ++state.qualityRunId,
+    entryKey: state.selected.key,
+    entryType: state.selected.type,
+    entryName: state.selected.name,
+    revision: state.renderRevision,
+    w3c: cached.w3c,
+    axe: cached.axe,
+    restored: true
+  }
+  state.activeQualityRun = report
+  renderQualityReport(report)
 }
 
 function scheduleAutomaticAxeCheck() {
@@ -458,9 +623,11 @@ function renderQualityReport(report) {
 
   elements.qualityPanel.setAttribute('aria-busy', 'false')
   elements.qualityButton.disabled = false
+  if (!report.restored) saveQualityRecord(state.selected, currentQualityContext(), report)
+  const origin = report.restored ? ' Résultat repris : aucune source modifiée depuis le dernier contrôle.' : ''
   elements.qualityLive.textContent = report.w3c.status === 'idle'
-    ? `${summary.label}. Lancez le contrôle du rendu pour vérifier le HTML W3C. Une revue RGAA manuelle reste nécessaire.`
-    : `${summary.label}. Une revue RGAA manuelle reste nécessaire.`
+    ? `${summary.label}.${origin} Lancez le contrôle du rendu pour vérifier le HTML W3C. Une revue RGAA manuelle reste nécessaire.`
+    : `${summary.label}.${origin} Une revue RGAA manuelle reste nécessaire.`
   renderCatalog(elements.search.value)
 }
 
@@ -692,7 +859,7 @@ function sendPreviewSettings() {
   }, location.origin)
   if (state.renderedHtml) {
     forgetSelectedQualityReport()
-    scheduleAutomaticAxeCheck()
+    checkQualityIfNeeded()
   }
 }
 
@@ -703,7 +870,7 @@ function updateViewport(event) {
     : `${event.target.value}px`
   if (state.renderedHtml) {
     forgetSelectedQualityReport()
-    scheduleAutomaticAxeCheck()
+    checkQualityIfNeeded()
   }
 }
 
@@ -723,7 +890,14 @@ function handlePreviewMessage(event) {
     if (!isCurrentRender(event.data.revision, state.renderRevision)) return
     elements.renderStatus.textContent = 'Rendu à jour'
     updateRenderedHtml(event.data.html)
-    scheduleAutomaticAxeCheck()
+    renderInstances(event.data.instances ?? [])
+    if (state.selected?.type === 'tokens') {
+      renderContrastBadge(event.data.meta?.contrast)
+      state.selected.contrast = event.data.meta?.contrast
+      renderCatalog(elements.search.value)
+      return
+    }
+    checkQualityIfNeeded()
     return
   }
 
@@ -769,6 +943,12 @@ function handlePreviewMessage(event) {
     // L'aperçu prend la hauteur de son contenu : c'est la zone canvas qui défile, pas l'iframe.
     const height = Math.max(448, Number(event.data.height) || 448)
     elements.previewFrame.style.height = `${height}px`
+
+    // Composant plus large que son conteneur, ou page plus large que la fenêtre.
+    const overflow = Number(event.data.overflow) || 0
+    setQualityBadge(elements.overflowBadge, overflow > 0 ? 'fail' : 'pass', overflow > 0
+      ? `Débordement · ${overflow} px`
+      : 'Débordement · aucun')
   }
 }
 
